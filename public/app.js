@@ -211,7 +211,7 @@ $('add').addEventListener('submit', async (e) => {
   $('reply').textContent = 'Looking it up…';
   if (await attempt($('reply'), '', 'watch', { symbol })) {
     $('symbol').value = '';
-    look(symbol);
+    look(symbol === 'XAU' && !stock('XAU') ? 'GLD' : symbol); // real gold is followed through a fund
   }
 });
 $('remove').addEventListener('click', () => attempt($('reply'), `Removed ${picked}.`, 'unwatch', { symbol: picked }));

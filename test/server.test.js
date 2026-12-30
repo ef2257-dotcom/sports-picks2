@@ -53,6 +53,13 @@ test('password protects everything when set', async (t) => {
   assert.equal((await fetch(base, { headers: { authorization } })).status, 200);
 });
 
+test('XAU follows gold through the GLD fund', async () => {
+  const fetch = async () => ({ ok: true, json: async () => ({ GLD: { latestTrade: { p: 1, t: '2026-01-05T15:00:00Z' } } }) });
+  const feed = new AlpacaFeed({ key: 'k', secret: 's', symbols: ['XAU', 'GLD', 'AAPL'], fetch });
+  assert.deepEqual(feed.symbols, ['GLD', 'AAPL']);
+  assert.deepEqual(await feed.add('XAU'), { symbol: 'GLD', name: 'Gold, via the GLD fund' });
+});
+
 test('Alpaca answers are converted, and a news failure keeps prices flowing', async () => {
   const fake = async (url) => url.includes('/movers')
     ? { ok: true, json: async () => ({ gainers: [{ symbol: 'UPUP', price: 9.5, percent_change: 20 }, { symbol: 'PENY', price: 0.2, percent_change: 300 }], losers: [{ symbol: 'DOWN', price: 50, percent_change: -30 }] }) }

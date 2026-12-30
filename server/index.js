@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Desk, InputError } from '../public/engine/desk.js';
 import { SimFeed } from '../public/engine/sim.js';
-import { AlpacaFeed } from './alpaca.js';
+import { AlpacaFeed, instrument } from './alpaca.js';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC = path.join(ROOT, 'public');
@@ -41,7 +41,7 @@ export function createServer({ desk, feed, crash, password, save = () => {} }) {
       if (Object.keys(desk.quotes).length >= 50) throw new InputError('Your list is full at 50 stocks. Remove one first.');
       const found = await feed.add(symbol);
       if (!found) throw new InputError(`No stock found for ${symbol}.${desk.simulated ? ' This is the invented market; connect real prices to look up any US stock.' : ''}`);
-      if (Object.hasOwn(desk.quotes, symbol)) return; // added twice at once
+      if (Object.hasOwn(desk.quotes, found.symbol)) return; // already there under its other name
       desk.watch(found);
       desk.apply(await (feed.poll ?? feed.step).call(feed));
     },
@@ -158,12 +158,12 @@ function start() {
 
   let feed;
   if (live) {
-    const symbols = (env.SYMBOLS ?? 'AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,JPM,SPY,QQQ').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
+    const symbols = (env.SYMBOLS ?? 'AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,JPM,SPY,QQQ,XAU').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
     feed = new AlpacaFeed({ key: env.ALPACA_KEY_ID, secret: env.ALPACA_SECRET_KEY, symbols: saved ? Object.keys(saved.quotes) : [...new Set(symbols)] });
   } else {
     feed = new SimFeed({ quotes: saved?.quotes });
   }
-  const instruments = live ? feed.symbols.map((symbol) => ({ symbol, name: symbol })) : saved ? feed.all.filter((i) => saved.quotes[i.symbol]) : feed.instruments;
+  const instruments = live ? feed.symbols.map(instrument) : saved ? feed.all.filter((i) => saved.quotes[i.symbol]) : feed.instruments;
   const desk = new Desk({ instruments, simulated: !live, saved, maxAgeMs: live ? 5 * 60_000 : Infinity });
   if (!live && !saved) for (let i = 300; i > 0; i--) desk.apply(feed.step(Date.now() - i * 1000));
 

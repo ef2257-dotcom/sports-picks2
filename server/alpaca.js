@@ -1,10 +1,16 @@
 // Real US stock prices and news from Alpaca (alpaca.markets). Read-only: it never places orders.
 const HOST = 'https://data.alpaca.markets';
 
+// Alpaca has no spot gold price (XAU), so gold is followed through GLD, a fund that holds gold bars.
+// Its share price moves with gold but is a fraction of the price of an ounce.
+const ALIASES = { XAU: 'GLD' };
+const NAMES = { GLD: 'Gold, via the GLD fund' };
+export const instrument = (symbol) => ({ symbol, name: NAMES[symbol] ?? symbol });
+
 export class AlpacaFeed {
   constructor({ key, secret, symbols, fetch = globalThis.fetch }) {
     this.headers = { 'APCA-API-KEY-ID': key, 'APCA-API-SECRET-KEY': secret };
-    this.symbols = symbols;
+    this.symbols = [...new Set(symbols.map((s) => ALIASES[s] ?? s))];
     this.dailyAt = 0;
     this.fetch = fetch;
   }
@@ -18,7 +24,8 @@ export class AlpacaFeed {
   }
 
   // Checks a symbol exists before watching it: one bad symbol can fail the whole price request.
-  async add(symbol) {
+  async add(asked) {
+    const symbol = ALIASES[asked] ?? asked;
     const snaps = await this.#get('/v2/stocks/snapshots', { symbols: symbol, feed: 'iex' }).catch((e) => {
       if (/answered 4(00|04|22)/.test(e.message)) return {};
       throw e;
@@ -26,7 +33,7 @@ export class AlpacaFeed {
     if (!snaps[symbol]?.latestTrade) return null;
     if (!this.symbols.includes(symbol)) this.symbols.push(symbol);
     this.dailyAt = 0;
-    return { symbol, name: symbol };
+    return instrument(symbol);
   }
 
   remove(symbol) {

@@ -2,11 +2,14 @@
 const COMPANIES = [
   ['HALO', 'Halden Optics', 18240, 0.0014], ['BRIX', 'Brixmoor Homes', 6415, 0.001], ['VOLT', 'Voltane Motors', 24110, 0.0022],
   ['MEDA', 'Medara Health', 9870, 0.0012], ['ORCA', 'Orcadia Shipping', 4325, 0.0015], ['LUMN', 'Lumen & Pine', 7730, 0.0011],
-  ['KITE', 'Kitewire Networks', 13290, 0.0017], ['GRNO', 'Granero Foods', 5580, 0.0007], ['TERN', 'Tern Air', 3145, 0.0019],
+  ['KITE', 'Kitewire Networks', 13290, 0.0017], ['XAU', 'Gold, per ounce', 400000, 0.0008],
+  ['GRNO', 'Granero Foods', 5580, 0.0007], ['TERN', 'Tern Air', 3145, 0.0019],
   ['QUAY', 'Quayside Bank', 11060, 0.0009],
 ];
 const GOOD = ['{n} beats profit forecasts', '{n} wins major contract', '{n} raises outlook for the year', 'Analysts upgrade {n}', '{n} announces share buyback'];
 const BAD = ['{n} warns of weak demand', 'Regulators open investigation into {n}', '{n} misses sales targets', '{n} recalls flagship product', 'Analysts downgrade {n}'];
+const GOLD_GOOD = ['Gold gains as investors look for safety', 'Gold rises on central bank buying'];
+const GOLD_BAD = ['Gold falls as interest rates climb', 'Gold drops as investors return to stocks'];
 
 export function seeded(seed) {
   let a = seed >>> 0;
@@ -20,7 +23,7 @@ export function seeded(seed) {
 
 export class SimFeed {
   all = COMPANIES.map(([symbol, name]) => ({ symbol, name }));
-  instruments = this.all.slice(0, 7); // the rest are there to be found by the market scan
+  instruments = this.all.slice(0, 8); // the rest are there to be found by the market scan
 
   constructor({ random = Math.random, quotes = {} } = {}) {
     this.random = random;
@@ -55,8 +58,10 @@ export class SimFeed {
 
   // A market-wide scare, so you can watch the agent react.
   crash() {
-    for (const s of this.stocks) s.push -= 0.09 + s.vol * 45;
-    this.pendingNews.push({ headline: 'Markets tumble in broad sell-off as recession fears grow', symbols: this.stocks.map((s) => s.symbol) });
+    // Gold often rises when shares are sold off, so here it does too.
+    const shares = this.stocks.filter((s) => s.symbol !== 'XAU');
+    for (const s of this.stocks) s.push += s.symbol === 'XAU' ? 0.03 : -(0.09 + s.vol * 45);
+    this.pendingNews.push({ headline: 'Markets tumble in broad sell-off as recession fears grow', symbols: shares.map((s) => s.symbol) });
   }
 
   step(ts = Date.now()) {
@@ -65,7 +70,8 @@ export class SimFeed {
       const s = this.#pick(this.stocks);
       const good = this.random() < 0.55;
       s.push += (good ? 1 : -1) * s.vol * (4 + this.random() * 14);
-      this.pendingNews.push({ headline: this.#pick(good ? GOOD : BAD).replace('{n}', s.name), symbols: [s.symbol] });
+      const [up, down] = s.symbol === 'XAU' ? [GOLD_GOOD, GOLD_BAD] : [GOOD, BAD];
+      this.pendingNews.push({ headline: this.#pick(good ? up : down).replace('{n}', s.name), symbols: [s.symbol] });
     }
     const market = this.#normal() * 0.0005;
     const quotes = {};

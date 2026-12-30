@@ -17,7 +17,7 @@ By default the market is invented. For real US prices and headlines, create a fr
 
     ALPACA_KEY_ID=... ALPACA_SECRET_KEY=... npm start
 
-You can then look up any US ticker from the page. Prices and news are checked every 15 seconds.
+You can then look up any US ticker from the page. `XAU` (gold) is followed through GLD, a fund that holds gold, because Alpaca has no spot gold price; its share price is a fraction of the price of an ounce. Prices and news are checked every 15 seconds.
 
 | Variable | Meaning |
 | --- | --- |
