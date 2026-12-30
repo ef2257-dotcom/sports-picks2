@@ -1,11 +1,15 @@
-import { Desk, usd } from './engine/desk.js';
+import { Desk, InputError, usd } from './engine/desk.js';
 import { SimFeed } from './engine/sim.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const signed = (n, text) => `<span class="${n < 0 ? 'down' : 'up'}">${n < 0 ? '−' : '+'}${text}</span>`;
 const pct = (n) => signed(n, `${Math.abs(n).toFixed(1)}%`);
-const time = (ts) => new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const time = (ts) => {
+  const d = new Date(ts);
+  const clock = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return d.toDateString() === new Date().toDateString() ? clock : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${clock}`;
+};
 
 // ---- Where the data comes from: our server, or an invented market inside this page.
 function serverSource(onState, onProblem) {
@@ -23,14 +27,23 @@ function serverSource(onState, onProblem) {
 function demoSource(onState) {
   const feed = new SimFeed();
   const desk = new Desk({ instruments: feed.instruments, simulated: true });
-  for (let i = 300; i > 0; i--) {
-    desk.apply(feed.step(Date.now() - i * 1000));
-    if (i === 40) for (const [symbol, qty] of [['HALO', 90], ['VOLT', 60], ['MEDA', 120], ['TERN', 250]]) desk.order({ side: 'buy', symbol, qty });
-  }
+  for (let i = 300; i > 0; i--) desk.apply(feed.step(Date.now() - i * 1000));
   const show = () => onState(desk.snapshot());
   setInterval(() => { desk.apply(feed.step()); show(); }, 1000);
   setTimeout(show);
-  const run = { order: (b) => desk.order(b), decide: (b) => desk.decide(b), settings: (b) => desk.configure(b), crash: () => feed.crash() };
+  const run = {
+    dismiss: (b) => desk.dismiss(b),
+    settings: (b) => desk.configure(b),
+    unwatch: (b) => desk.unwatch(b.symbol),
+    crash: () => feed.crash(),
+    watch: (b) => {
+      const found = feed.all.find((i) => i.symbol === b.symbol.trim().toUpperCase());
+      if (!found) throw new InputError(`This demo only has invented stocks: ${feed.all.map((i) => i.symbol).join(', ')}.`);
+      if (Object.hasOwn(desk.quotes, found.symbol)) return;
+      desk.watch(found);
+      desk.apply(feed.step());
+    },
+  };
   return async (action, body) => { run[action](body); show(); };
 }
 
@@ -39,6 +52,7 @@ let state = null;
 let picked = null;
 let pointerDown = false;
 let hover = null;
+const LIMITS = ['dropPct', 'marketPct'];
 
 // Replacing a button mid-press would swallow the click, so drawing waits for the release.
 addEventListener('pointerdown', () => { pointerDown = true; }, true);
@@ -53,70 +67,67 @@ function put(el, html) {
 }
 
 const stock = (symbol) => state.stocks.find((s) => s.symbol === symbol);
-const stopPrice = (h) => Math.round(h.peak * (1 - state.settings.stopPct / 100));
+const change = (s) => (s.price && s.prevClose ? pct((s.price / s.prevClose - 1) * 100) : '');
 
 function draw() {
   if (!state || pointerDown) return;
-  if (!stock(picked)) picked = state.holdings[0]?.symbol ?? state.stocks[0].symbol;
+  if (!stock(picked)) picked = state.stocks[0].symbol;
   const s = stock(picked);
-  const held = state.holdings.find((h) => h.symbol === picked);
-  const total = (state.value / state.startCash - 1) * 100;
-
-  $('source').textContent = state.simulated ? 'Practice money, invented market' : 'Practice money, real prices';
-  put($('totals'), `<div><dt>Account</dt><dd>${usd(state.value)}</dd></div><div><dt>Since you started</dt><dd>${pct(total)}</dd></div><div><dt>Cash</dt><dd>${usd(state.cash)}</dd></div>`);
-
+  const live = $('span-live').checked;
+  $('source').textContent = state.simulated ? 'Invented market' : 'Real prices and news';
   $('chart-title').textContent = s.name === s.symbol ? s.symbol : `${s.name} (${s.symbol})`;
-  put($('quote'), s.price ? `<strong>${usd(s.price)}</strong> ${s.prevClose ? `${pct((s.price / s.prevClose - 1) * 100)} today` : ''}` : 'Waiting for the first price');
-  drawChart(s, held);
-  const f = s.forecast;
-  const ahead = state.simulated ? 'the next minute' : 'the next 15 minutes of trading';
+  put($('quote'), s.price ? `<strong>${usd(s.price)}</strong> ${s.prevClose ? `${change(s)} today` : ''}` : 'Waiting for the first price');
+  const f = live ? s.forecast : s.facts?.ahead;
+  drawChart(s, live ? s.history.slice(-180) : s.facts ? [...s.daily, s.price] : [], f, live);
   const { made, inRange, direction } = state.score;
-  $('outlook').textContent = !f ? 'The agent needs about 20 price updates before it will make a forecast.'
-    : `Over ${ahead}, probably between ${usd(f.low)} and ${usd(f.high)}, with a ${Math.round(f.up * 100)}% chance of rising.` +
-      (made ? ` Track record this session: price landed in the range ${Math.round((inRange / made) * 100)}% of the time, and up or down was right ${Math.round((direction / made) * 100)}% (${made} forecasts). A coin flip gets 50%.` : '');
-  drawCost();
+  $('outlook').textContent = !f ? (live ? 'The agent needs about 20 price updates before it will make a live forecast.' : 'Waiting for a longer price history.')
+    : live ? `Over ${state.simulated ? 'the next minute' : 'the next 15 minutes of trading'}, probably between ${usd(f.low)} and ${usd(f.high)}, with a ${Math.round(f.up * 100)}% chance of rising.` +
+      (made ? ` Track record this session: price landed in the range ${Math.round((inRange / made) * 100)}% of the time, and up or down was right ${Math.round((direction / made) * 100)}% (${made} forecasts). A coin flip gets 50%.` : '')
+    : `In a month, probably between ${usd(f.low)} and ${usd(f.high)}, judging by how much it has moved over the past year. About one time in five it should land outside that.`;
 
-  const n = state.actions.length;
-  $('mood').textContent = !state.holdings.length ? 'You are all in cash, so there is nothing to protect. It is still watching prices and news.'
-    : n ? `${n === 1 ? 'One thing needs' : `${n} things need`} your attention.`
-    : `Watching ${state.holdings.length} ${state.holdings.length === 1 ? 'holding' : 'holdings'}. No limits hit.`;
-  const mode = $(`mode-${state.settings.mode}`);
-  if (!mode.checked) mode.checked = true;
-  put($('asks'), state.actions.map((a) => `<div class="ask"><p>${esc(a.reason)}</p>${state.settings.mode === 'watch' ? '' :
-    `<div><button class="main" data-key="yes ${esc(a.key)}">Sell now</button><button data-key="no ${esc(a.key)}">Keep for now</button></div>`}</div>`).join(''));
-  $('crash').hidden = !state.simulated;
-  put($('journal'), state.journal.map((j) => `<li>${esc(j.text)}<small>${time(j.ts)}</small></li>`).join('') || '<li>Nothing yet. Buy a stock and it will start guarding it.</li>');
+  // Every bar shares one scale, so wider really does mean less certain.
+  const ranges = state.stocks.filter((q) => q.facts).map((q) => ({ symbol: q.symbol, low: (q.facts.ahead.low / q.price - 1) * 100, high: (q.facts.ahead.high / q.price - 1) * 100 }));
+  const widest = Math.max(...ranges.flatMap((r) => [-r.low, r.high]));
+  put($('ahead'), ranges.map((r) => `<button data-key="${esc(r.symbol)}" aria-pressed="${r.symbol === picked}"><b>${esc(r.symbol)}</b><span>${pct(r.low)}</span><i style="--l:${(50 + (r.low / widest) * 50).toFixed(1)}%;--r:${(50 - (r.high / widest) * 50).toFixed(1)}%"></i><span>${pct(r.high)}</span></button>`).join('') || '<p>Waiting for a longer price history.</p>');
+  $('overview').textContent = state.overview;
+  put($('movers'), state.movers.map((m) => `<li><span><b>${esc(m.symbol)}</b>${m.name === m.symbol ? '' : ` ${esc(m.name)}`}<small>${usd(m.price)}</small></span><span>${pct(m.today)}</span><button data-key="${esc(m.symbol)}">Watch</button></li>`).join('') || '<li>Nothing new right now.</li>');
+
+  const n = state.alerts.length;
+  $('mood').textContent = n ? `${n === 1 ? 'One warning' : `${n} warnings`} right now.` : `Watching ${state.stocks.length} ${state.stocks.length === 1 ? 'stock' : 'stocks'}. Nothing worrying.`;
+  put($('asks'), state.alerts.slice(0, 2).map((a) => `<div class="ask"><p>${esc(a.text)}</p><div>${a.symbol && a.symbol !== picked ? `<button class="main" data-key="see ${esc(a.symbol)}">Look into it</button>` : ''}<button data-key="ok ${esc(a.key)}">Got it</button></div></div>`).join('')
+    + (n > 2 ? `<p>And ${n - 2} more, listed under past warnings.</p>` : ''));
+  $('brief-title').textContent = `Its read on ${s.symbol}`;
+  $('brief').textContent = s.brief;
+  const facts = s.facts;
+  put($('facts'), facts ? [['Risk', facts.risk], ['Usual daily move', `${facts.usual.toFixed(1)}%`], ['High', usd(facts.high)], ['Low', usd(facts.low)], ['Past week', pct(facts.week)], ['Worst fall', pct(facts.worst)]]
+    .map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join('') : '');
 
   put($('stocks').tBodies[0], state.stocks.map((q) => `<tr><td><button data-key="${esc(q.symbol)}" aria-pressed="${q.symbol === picked}">${esc(q.symbol)}${q.name === q.symbol ? '' : `<small>${esc(q.name)}</small>`}</button></td>
-    <td>${q.price ? usd(q.price) : 'None yet'}${q.price && q.stale ? '<small>closed</small>' : ''}</td><td>${q.price && q.prevClose ? pct((q.price / q.prevClose - 1) * 100) : ''}</td>
-    <td>${q.forecast ? `${(q.forecast.low / 100).toFixed(2)} to ${(q.forecast.high / 100).toFixed(2)}` : 'Learning'}</td></tr>`).join(''));
-  put($('held').tBodies[0], state.holdings.map((h) => `<tr><td><button data-key="${esc(h.symbol)}" aria-pressed="${h.symbol === picked}">${esc(h.symbol)}</button></td>
-    <td>${h.qty}</td><td>${signed(h.qty * h.price - h.cost, usd(Math.abs(h.qty * h.price - h.cost)))}</td><td>${usd(stopPrice(h))}</td></tr>`).join('')
-    || '<tr><td class="empty" colspan="4">You hold no shares. Pick a stock and buy some.</td></tr>');
-
-  for (const key of ['stopPct', 'floorPct', 'maxWeightPct']) if (!$(key).dataset.edited) $(key).value = state.settings[key];
-  put($('news'), state.news.map((i) => {
+    <td>${q.price ? usd(q.price) : 'None yet'}${q.price && q.stale ? '<small>closed</small>' : ''}</td><td>${change(q)}</td>
+    <td>${q.facts ? pct(q.facts.month) : ''}</td><td>${q.facts && q.facts.year !== null ? pct(q.facts.year) : ''}</td></tr>`).join(''));
+  $('remove').textContent = `Remove ${picked}`;
+  $('crash').hidden = !state.simulated;
+  for (const key of LIMITS) if (!$(key).dataset.edited) $(key).value = state.settings[key];
+  put($('journal'), state.journal.map((j) => `<li>${esc(j.text)}<small>${time(j.ts)}</small></li>`).join('') || '<li>No warnings so far.</li>');
+  const news = $('only').checked ? state.news.filter((i) => i.symbols.includes(picked)) : state.news;
+  put($('news'), news.map((i) => {
     const text = i.url ? `<a href="${esc(i.url)}" rel="noopener noreferrer" target="_blank">${esc(i.headline)}</a>` : esc(i.headline);
     const read = i.score <= -0.2 ? '<span class="down">Bad for the price</span>' : i.score >= 0.2 ? '<span class="up">Good for the price</span>' : 'Neutral';
-    const about = i.symbols.length === state.stocks.length ? 'Everything' : i.symbols.join(', ');
+    const about = i.symbols.length > 5 ? `${i.symbols.length} stocks` : i.symbols.join(', ') || 'Market';
     return `<li>${text}<small>${time(i.ts)} · ${esc(about)} · ${read}</small></li>`;
   }).join('') || '<li>No headlines yet.</li>');
-  put($('orders'), state.orders.map((o) => `<li>${o.side === 'buy' ? 'Bought' : 'Sold'} ${o.qty} ${esc(o.symbol)} at ${usd(o.price)}${o.gain === null ? '' : `, ${signed(o.gain, usd(Math.abs(o.gain)))}`}<small>${time(o.ts)} · ${o.by === 'agent' ? 'Your agent' : 'You'}</small></li>`).join('') || '<li>No trades yet.</li>');
 
   $('note').textContent = document.documentElement.dataset.source === 'demo'
-    ? 'This demo runs inside your browser. The companies, prices and news are invented, the starting holdings are samples, and everything resets when you reload.'
+    ? 'This demo runs inside your browser. The companies, prices and news are invented, and everything resets when you reload.'
     : state.simulated ? 'The companies, prices and news are invented. See the README to connect real prices.' : 'Prices are from the IEX exchange through Alpaca and can differ slightly from other venues.';
   if (state.feedError) problem(`Trouble getting market data: ${state.feedError}`);
 }
 
-function drawChart(s, held) {
+function drawChart(s, points, f, live) {
   const box = $('chart');
   const w = box.clientWidth, h = box.clientHeight;
-  const points = s.history.slice(-180);
   if (points.length < 2) return put(box, '');
-  const f = s.forecast;
-  const stop = held && stopPrice(held);
-  const all = [...points, ...(f ? [f.low, f.high] : []), ...(held ? [stop] : [])];
+  const all = [...points, ...(f ? [f.low, f.high] : [])];
   const lo = Math.min(...all), hi = Math.max(...all), pad = (hi - lo || 1) * 0.08;
   const right = 62, bottom = 24;
   const now = (w - right) * 0.76;
@@ -132,30 +143,22 @@ function drawChart(s, held) {
   }
   const grid = [0.1, 0.5, 0.9].map((t) => {
     const p = lo + (hi - lo) * t;
-    const near = held && Math.abs(y(p) - y(stop)) < 15;
-    return `<line x1="0" x2="${end}" y1="${y(p)}" y2="${y(p)}" stroke="var(--line)"/>${near ? '' : `<text x="${end + 8}" y="${y(p) + 4}">${(p / 100).toFixed(2)}</text>`}`;
+    return `<line x1="0" x2="${end}" y1="${y(p)}" y2="${y(p)}" stroke="var(--line)"/><text x="${end + 8}" y="${y(p) + 4}">${(p / 100).toFixed(2)}</text>`;
   }).join('');
-  const stopLine = held ? `<line x1="0" x2="${end}" y1="${y(stop)}" y2="${y(stop)}" stroke="var(--down)" stroke-width="2" stroke-dasharray="6 5"/>
-    <text x="4" y="${y(stop) - 7}">Agent acts at ${usd(stop)}</text><text x="${end + 8}" y="${y(stop) + 4}">${(stop / 100).toFixed(2)}</text>` : '';
   let tip = '';
   if (hover !== null && hover <= end) {
     const i = Math.round((Math.min(hover, now) / now) * (points.length - 1));
     const future = hover > now + 6 && f;
-    const label = future ? `Likely ${(f.low / 100).toFixed(2)} to ${(f.high / 100).toFixed(2)}` : usd(points[i]);
+    const ago = points.length - 1 - i;
+    const label = future ? `Likely ${(f.low / 100).toFixed(2)} to ${(f.high / 100).toFixed(2)}` : usd(points[i]) + (live || !ago ? '' : `, ${ago} trading ${ago === 1 ? 'day' : 'days'} ago`);
     const tx = future ? hover : x(i), tw = label.length * 7.4 + 16;
     const left = Math.max(0, Math.min(tx - tw / 2, w - tw));
     tip = `<line x1="${tx}" x2="${tx}" y1="0" y2="${h - bottom}" stroke="var(--soft)"/>${future ? '' : `<circle cx="${tx}" cy="${y(points[i])}" r="5" fill="var(--ink)"/>`}
       <rect x="${left}" y="0" width="${tw}" height="26" rx="5" fill="var(--ink)"/><text x="${left + tw / 2}" y="18" text-anchor="middle" style="fill:#0b1433;font-weight:700">${label}</text>`;
   }
-  put(box, `<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Recent price of ${esc(s.symbol)} with the likely range ahead">${grid}${cone}${stopLine}
+  put(box, `<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Recent price of ${esc(s.symbol)} with the likely range ahead">${grid}${cone}
     <path d="${line}" fill="none" stroke="var(--cyan)" stroke-width="2" stroke-linejoin="round"/><circle cx="${now}" cy="${y(s.price)}" r="5" fill="var(--sun)"/>
-    <text x="0" y="${h - 4}">Earlier</text><text x="${now}" y="${h - 4}" text-anchor="middle">Now</text><text x="${w}" y="${h - 4}" text-anchor="end">Likely range</text>${tip}</svg>`);
-}
-
-function drawCost() {
-  const price = stock(picked)?.price;
-  const qty = $('qty').valueAsNumber;
-  $('cost').textContent = price && qty > 0 ? `About ${usd(price * qty)}` : '';
+    <text x="0" y="${h - 4}">${live ? 'Earlier' : 'A year ago'}</text><text x="${now}" y="${h - 4}" text-anchor="middle">Now</text><text x="${w}" y="${h - 4}" text-anchor="end">${live ? 'Next' : 'In a month'}</text>${tip}</svg>`);
 }
 
 function problem(text) {
@@ -180,36 +183,46 @@ async function attempt(out, done, action, body) {
   }
 }
 
-$('ticket').addEventListener('submit', (e) => {
-  e.preventDefault();
-  const side = e.submitter?.value ?? 'buy';
-  const qty = $('qty').valueAsNumber;
-  attempt($('reply'), `${side === 'buy' ? 'Bought' : 'Sold'} ${qty} ${picked}.`, 'order', { side, symbol: picked, qty });
-});
-$('qty').addEventListener('input', drawCost);
-for (const id of ['stocks', 'held']) $(id).addEventListener('click', (e) => {
-  const b = e.target.closest('[data-key]');
-  if (!b) return;
-  picked = b.dataset.key;
+function look(symbol) {
+  picked = symbol;
   hover = null;
   $('reply').textContent = '';
   draw();
   $('chartbox').scrollIntoView({ block: 'nearest', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+}
+for (const id of ['stocks', 'ahead']) $(id).addEventListener('click', (e) => {
+  const b = e.target.closest('[data-key]');
+  if (b) look(b.dataset.key);
+});
+$('movers').addEventListener('click', async (e) => {
+  const symbol = e.target.closest('[data-key]')?.dataset.key;
+  if (symbol && (await attempt($('reply'), `Now watching ${symbol}.`, 'watch', { symbol }))) look(symbol);
 });
 $('asks').addEventListener('click', (e) => {
   const b = e.target.closest('[data-key]');
   if (!b) return;
-  const [answer, ...key] = b.dataset.key.split(' ');
-  attempt($('reply'), answer === 'yes' ? 'Sold.' : 'Kept.', 'decide', { key: key.join(' '), approve: answer === 'yes' });
+  const [what, ...rest] = b.dataset.key.split(' ');
+  if (what === 'see') look(rest.join(' '));
+  else attempt($('reply'), '', 'dismiss', { key: rest.join(' ') });
 });
-$('modes').addEventListener('change', (e) => attempt($('reply'), '', 'settings', { mode: e.target.value }));
-$('crash').addEventListener('click', () => attempt($('reply'), 'A sell-off is starting. Watch the agent.', 'crash', {}));
+$('add').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const symbol = $('symbol').value.trim().toUpperCase();
+  $('reply').textContent = 'Looking it up…';
+  if (await attempt($('reply'), '', 'watch', { symbol })) {
+    $('symbol').value = '';
+    look(symbol);
+  }
+});
+$('remove').addEventListener('click', () => attempt($('reply'), `Removed ${picked}.`, 'unwatch', { symbol: picked }));
+$('spans').addEventListener('change', () => { hover = null; draw(); });
+$('only').addEventListener('change', draw);
+$('crash').addEventListener('click', () => attempt($('saved'), 'A sell-off is starting. Watch the agent.', 'crash', {}));
 $('limits').addEventListener('input', (e) => { e.target.dataset.edited = '1'; $('saved').textContent = ''; });
 $('limits').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const keys = ['stopPct', 'floorPct', 'maxWeightPct'];
-  if (await attempt($('saved'), 'Limits saved.', 'settings', Object.fromEntries(keys.map((k) => [k, $(k).valueAsNumber])))) {
-    for (const k of keys) delete $(k).dataset.edited;
+  if (await attempt($('saved'), 'Saved.', 'settings', Object.fromEntries(LIMITS.map((k) => [k, $(k).valueAsNumber])))) {
+    for (const k of LIMITS) delete $(k).dataset.edited;
   }
 });
 $('chart').addEventListener('pointermove', (e) => { hover = e.clientX - $('chart').getBoundingClientRect().left; draw(); });

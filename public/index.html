@@ -2,8 +2,8 @@
 <html lang="en" data-source="demo">
 <head>
 <meta charset="utf-8">
-<title>Lookout trading desk</title>
-<meta name="claude:search" content="A practice stock trading desk with a built-in agent. Buy and sell invented shares with practice money while the agent watches prices and headlines, forecasts a likely price range and sells or warns when a limit is hit. Dark navy screen with a price chart, watch list and agent panel. Also known as a paper trading simulator or trading dashboard.">
+<title>Lookout stock research</title>
+<meta name="claude:search" content="A stock research desk with a built-in agent. Pick a stock to see its price chart, likely range ahead, risk and a plain-English brief, while the agent watches prices and headlines and warns when something falls. This version uses an invented market. Dark navy screen with a chart, watch list and agent panel. Also known as a stock tracker or market dashboard.">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Red+Hat+Display:wght@800&family=Red+Hat+Text:wght@400;500;700&display=swap">
 <link rel="stylesheet" href="style.css">
@@ -12,7 +12,6 @@
 <header>
   <h1>Lookout</h1>
   <p id="source">Starting up</p>
-  <dl id="totals"></dl>
 </header>
 <p id="problem" role="alert" hidden></p>
 <main>
@@ -21,70 +20,70 @@
       <h2 id="chart-title">Price</h2>
       <p id="quote"></p>
     </div>
+    <fieldset id="spans" class="pick">
+      <legend>Show</legend>
+      <label><input type="radio" name="span" id="span-year" value="year" checked><span>Past year</span></label>
+      <label><input type="radio" name="span" id="span-live" value="live"><span>Live</span></label>
+    </fieldset>
     <div id="chart"></div>
     <p id="outlook"></p>
-    <form id="ticket">
-      <label for="qty">Shares</label>
-      <input id="qty" type="number" inputmode="numeric" min="1" step="1" value="10" required>
-      <button type="submit" value="buy" class="main">Buy</button>
-      <button type="submit" value="sell">Sell</button>
-      <output id="cost" for="qty"></output>
-    </form>
-    <p id="reply" role="status"></p>
+    <h3>Where your stocks could be in a month</h3>
+    <div id="ahead"></div>
   </section>
 
   <section id="agent" aria-labelledby="agent-title">
-    <h2 id="agent-title">Your agent</h2>
+    <h2 id="agent-title">Your analyst</h2>
+    <p id="overview"></p>
     <p id="mood"></p>
-    <fieldset id="modes">
-      <legend>When a limit is hit</legend>
-      <label><input type="radio" name="mode" id="mode-watch" value="watch"><span>Warn me</span></label>
-      <label><input type="radio" name="mode" id="mode-ask" value="ask"><span>Ask me</span></label>
-      <label><input type="radio" name="mode" id="mode-auto" value="auto"><span>Sell for me</span></label>
-    </fieldset>
     <div id="asks" aria-live="polite"></div>
-    <button id="crash" type="button" hidden>Test it: crash the market</button>
-    <h3>What it has done</h3>
-    <ol id="journal" tabindex="0" aria-label="Agent log"></ol>
+    <h3 id="brief-title">Its read</h3>
+    <p id="brief"></p>
+    <dl id="facts"></dl>
   </section>
 
   <section aria-labelledby="stocks-title">
     <h2 id="stocks-title">Watch list</h2>
-    <table id="stocks">
-      <thead><tr><th>Stock</th><th>Price</th><th>Today</th><th>Likely range</th></tr></thead>
-      <tbody></tbody>
-    </table>
-  </section>
-
-  <section aria-labelledby="held-title">
-    <h2 id="held-title">Your holdings</h2>
-    <table id="held">
-      <thead><tr><th>Stock</th><th>Shares</th><th>Gain</th><th>Stop price</th></tr></thead>
-      <tbody></tbody>
-    </table>
-    <h3>Your limits</h3>
-    <form id="limits">
-      <label for="stopPct">Sell a stock that falls this far from its peak <span><input id="stopPct" type="number" min="2" max="50" step="1" required> %</span></label>
-      <label for="floorPct">Go to cash if the account falls this far <span><input id="floorPct" type="number" min="2" max="50" step="1" required> %</span></label>
-      <label for="maxWeightPct">Most of the account in one stock <span><input id="maxWeightPct" type="number" min="5" max="100" step="1" required> %</span></label>
-      <button type="submit">Save limits</button>
-      <p id="saved" role="status"></p>
+    <form id="add">
+      <label for="symbol">Look up a stock</label>
+      <input id="symbol" type="text" placeholder="AAPL" maxlength="8" autocapitalize="characters" autocomplete="off" spellcheck="false" required>
+      <button type="submit" class="main">Add</button>
+      <button type="button" id="remove">Remove</button>
     </form>
+    <p id="reply" role="status"></p>
+    <table id="stocks">
+      <thead><tr><th>Stock</th><th>Price</th><th>Today</th><th>Month</th><th>Year</th></tr></thead>
+      <tbody></tbody>
+    </table>
   </section>
 
   <section aria-labelledby="news-title">
+    <h2>Found across the market</h2>
+    <p class="soft">Big moves today in stocks you are not watching.</p>
+    <ul id="movers"></ul>
     <h2 id="news-title">News it has read</h2>
-    <ol id="news"></ol>
+    <label class="check"><input type="checkbox" id="only"> Only the stock I am looking at</label>
+    <ol id="news" tabindex="0" aria-label="Headlines"></ol>
   </section>
 
-  <section aria-labelledby="orders-title">
-    <h2 id="orders-title">Trades</h2>
-    <ol id="orders"></ol>
+  <section aria-labelledby="limits-title">
+    <h2 id="limits-title">When to warn me</h2>
+    <form id="limits">
+      <label for="dropPct">A stock falls this much in a day <span><input id="dropPct" type="number" min="1" max="50" step="0.5" required> %</span></label>
+      <label for="marketPct">My whole list falls this much on average <span><input id="marketPct" type="number" min="1" max="50" step="0.5" required> %</span></label>
+      <button type="submit">Save</button>
+      <p id="saved" role="status"></p>
+    </form>
+    <button id="crash" type="button" hidden>Test it: crash the market</button>
+  </section>
+
+  <section aria-labelledby="journal-title">
+    <h2 id="journal-title">Past warnings</h2>
+    <ol id="journal" tabindex="0" aria-label="Past warnings"></ol>
   </section>
 </main>
 <footer>
   <p id="note"></p>
-  <p>Practice money only. Forecasts are estimates, not advice. A stop limits losses but cannot rule them out: prices can fall past it before a sale goes through.</p>
+  <p>For research only, not financial advice. Forecasts are estimates and will sometimes be wrong.</p>
 </footer>
 <script type="module" src="app.js"></script>
 </body>

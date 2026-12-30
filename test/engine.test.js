@@ -1,127 +1,85 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Ledger } from '../public/engine/ledger.js';
 import { Desk } from '../public/engine/desk.js';
+import { study } from '../public/engine/agent.js';
 import { SimFeed, seeded } from '../public/engine/sim.js';
 import { scoreHeadline } from '../public/engine/news.js';
 
-const two = [{ symbol: 'AAA', name: 'A' }, { symbol: 'BBB', name: 'B' }];
-function rig(mode, extra = {}) {
+const three = ['AAA', 'BBB', 'CCC'].map((symbol) => ({ symbol, name: symbol }));
+function rig() {
   let ts = 1_000_000;
-  const desk = new Desk({ instruments: two, simulated: true, now: () => ts, ...extra });
-  const price = (AAA, BBB = 10000, news = []) => {
+  const desk = new Desk({ instruments: three, simulated: true, now: () => ts });
+  const price = (AAA, BBB = 10000, CCC = 10000, news = []) => {
     ts += 1000;
-    desk.apply({ quotes: { AAA: { price: AAA, ts }, BBB: { price: BBB, ts } }, news: news.map((n) => ({ ts, id: `n${ts}`, symbols: ['AAA'], ...n })) });
+    const q = (price) => ({ price, prevClose: 10000, ts });
+    desk.apply({ quotes: { AAA: q(AAA), BBB: q(BBB), CCC: q(CCC) }, news: news.map((n) => ({ ts, id: `n${ts}`, symbols: ['AAA'], ...n })) });
   };
   price(10000);
-  desk.configure({ mode });
   return { desk, price, wait: (ms) => (ts += ms) };
 }
+const keys = (desk) => desk.alerts.map((a) => a.key);
 
-test('ledger keeps cash, cost and gains exact', () => {
-  const l = new Ledger(null, 100_000);
-  l.buy('A', 3, 3333);
-  l.sell('A', 1, 4000);
-  l.sell('A', 2, 3000);
-  assert.equal(l.cash, 100_000 - 9999 + 4000 + 6000);
-  assert.equal(l.realized, l.cash - 100_000);
-  assert.deepEqual(l.positions, {});
+test('warns at the limit, once while the price hovers, and again after a recovery', () => {
+  const { desk, price } = rig();
+  price(9510);
+  assert.deepEqual(keys(desk), []);
+  for (let i = 0; i < 20; i++) price(i % 2 ? 9510 : 9490);
+  assert.deepEqual(keys(desk), ['drop:AAA']);
+  assert.equal(desk.journal.length, 1);
+  price(9900);
+  assert.deepEqual(keys(desk), []);
+  price(9400);
+  assert.equal(desk.journal.length, 2);
 });
 
-test('ledger refuses impossible orders and changes nothing', () => {
-  const l = new Ledger(null, 1000);
-  for (const q of [0, -1, 1.5, NaN, '1', null]) assert.throws(() => l.buy('A', q, 100));
-  assert.throws(() => l.buy('A', 11, 100), /afford 10/);
-  assert.throws(() => l.sell('A', 1, 100), /only hold 0/);
-  assert.equal(l.cash, 1000);
-});
-
-test('auto mode sells when the stop is hit, measured from the peak', () => {
-  const { desk, price } = rig('auto');
-  desk.order({ side: 'buy', symbol: 'AAA', qty: 100 });
-  price(12000);
-  price(11100);
-  assert.equal(desk.ledger.positions.AAA.qty, 100);
-  price(11000);
-  assert.equal(desk.ledger.positions.AAA, undefined);
-  assert.equal(desk.ledger.orders[0].by, 'agent');
-});
-
-test('ask mode waits for approval, and withdraws if the price recovers', () => {
-  const { desk, price } = rig('ask');
-  desk.order({ side: 'buy', symbol: 'AAA', qty: 100 });
-  price(9000);
-  assert.equal(desk.actions[0].key, 'stop:AAA');
-  assert.equal(desk.ledger.positions.AAA.qty, 100);
-  price(9800);
-  assert.equal(desk.actions.length, 0);
-  price(9000);
-  desk.decide({ key: 'stop:AAA', approve: false });
-  price(8900);
-  assert.equal(desk.actions.length, 0);
-  assert.throws(() => desk.decide({ key: 'stop:AAA', approve: true }), /no longer/);
-});
-
-test('approving sells, and warn-only mode never does', () => {
-  for (const mode of ['ask', 'watch']) {
-    const { desk, price } = rig(mode);
-    desk.order({ side: 'buy', symbol: 'AAA', qty: 100 });
-    price(9000);
-    assert.equal(desk.ledger.positions.AAA.qty, 100);
-    if (mode === 'ask') {
-      desk.decide({ key: 'stop:AAA', approve: true });
-      assert.equal(desk.ledger.positions.AAA, undefined);
-    }
-  }
-});
-
-test('account limit moves everything to cash', () => {
-  const { desk, price } = rig('auto');
-  desk.configure({ stopPct: 50 });
-  desk.order({ side: 'buy', symbol: 'AAA', qty: 390 });
-  desk.order({ side: 'buy', symbol: 'BBB', qty: 390 });
-  price(8500, 8500);
-  assert.deepEqual(desk.ledger.positions, {});
-});
-
-test('bad news halves a holding once per headline', () => {
-  const { desk, price } = rig('auto');
-  desk.order({ side: 'buy', symbol: 'AAA', qty: 100 });
-  for (let i = 0; i < 30; i++) price(10000 + (i % 2) * 10);
-  price(9990, 10000, [{ headline: 'Regulators open fraud investigation into A' }]);
-  assert.equal(desk.ledger.positions.AAA.qty, 50);
-  price(9980);
-  assert.equal(desk.ledger.positions.AAA.qty, 50);
-});
-
-test('a share-split-sized jump is never sold automatically', () => {
-  const { desk, price } = rig('auto');
-  desk.order({ side: 'buy', symbol: 'AAA', qty: 300 });
-  price(5000);
-  assert.equal(desk.ledger.positions.AAA.qty, 300);
-  assert.equal(desk.actions.length, 1);
-});
-
-test('stale prices block trades by you and the agent', () => {
-  const { desk, price, wait } = rig('auto', { maxAgeMs: 60_000 });
-  desk.order({ side: 'buy', symbol: 'AAA', qty: 100 });
+test('a dismissed warning stays away until it recovers and happens again', () => {
+  const { desk, price } = rig();
+  price(9400);
+  desk.dismiss({ key: 'drop:AAA' });
   price(9300);
-  wait(120_000);
-  desk.configure({ stopPct: 5 });
-  assert.equal(desk.ledger.positions.AAA.qty, 100);
-  assert.throws(() => desk.order({ side: 'sell', symbol: 'AAA', qty: 1 }), /too old/);
-  price(9300);
-  assert.equal(desk.ledger.positions.AAA, undefined);
+  assert.deepEqual(keys(desk), []);
+  price(10000);
+  price(9400);
+  assert.deepEqual(keys(desk), ['drop:AAA']);
 });
 
-test('account, limits and prices survive a restart', () => {
-  const { desk, price } = rig('ask');
-  desk.order({ side: 'buy', symbol: 'AAA', qty: 7 });
-  price(10500);
-  const again = new Desk({ instruments: two, simulated: true, saved: JSON.parse(JSON.stringify(desk)) });
-  assert.equal(again.value(), desk.value());
-  assert.deepEqual(again.ledger.positions, desk.ledger.positions);
-  assert.deepEqual(again.guard.settings, desk.guard.settings);
+test('warns when the whole list falls', () => {
+  const { desk, price } = rig();
+  price(9600, 9600, 9600);
+  assert.deepEqual(keys(desk), ['market']);
+});
+
+test('fresh bad news warns, and fades after an hour; old and good news do not', () => {
+  const { desk, price, wait } = rig();
+  price(10000, 10000, 10000, [{ headline: 'A beats forecasts' }, { id: 'old', headline: 'A fraud investigation', ts: -1e9 }]);
+  assert.deepEqual(keys(desk), []);
+  price(10000, 10000, 10000, [{ id: 'x', headline: 'Regulators open fraud investigation into A' }]);
+  assert.deepEqual(keys(desk), ['news:x']);
+  wait(61 * 60_000);
+  price(10001);
+  assert.deepEqual(keys(desk), []);
+});
+
+test('study works out changes, range and worst fall', () => {
+  const f = study([...Array(230).fill(10000), 12000, 9000, ...Array(20).fill(10000)], 11000);
+  assert.ok(Math.abs(f.year - 10) < 1e-9 && Math.abs(f.week - 10) < 1e-9);
+  assert.equal(f.high, 12000);
+  assert.equal(Math.round(f.worst), -25);
+  assert.ok(f.ahead.low < 11000 && f.ahead.high > 11000);
+  assert.equal(study([1, 2], 3), null);
+});
+
+test('list, limits and dismissals survive a restart', () => {
+  const { desk, price } = rig();
+  desk.configure({ dropPct: 4 });
+  price(9500);
+  desk.dismiss({ key: 'drop:AAA' });
+  const again = new Desk({ instruments: three, simulated: true, saved: JSON.parse(JSON.stringify(desk)) });
+  again.apply({});
+  assert.equal(again.settings.dropPct, 4);
+  assert.equal(again.quotes.AAA.price, 9500);
+  assert.deepEqual(again.alerts, []);
+  assert.throws(() => desk.configure({ dropPct: 0 }), RangeError);
 });
 
 test('headline scores', () => {
@@ -131,45 +89,20 @@ test('headline scores', () => {
   assert.equal(scoreHeadline('Acme constructor holds meeting'), 0);
 });
 
-test('over a long simulated run: range is roughly 80% right and the agent never buys', () => {
+test('over a long simulated run the live range is right roughly 80% of the time', () => {
   const feed = new SimFeed({ random: seeded(7) });
   let ts = 0;
   const desk = new Desk({ instruments: feed.instruments, simulated: true, now: () => ts });
   for (let i = 0; i < 6000; i++) desk.apply(feed.step((ts += 1000)));
-  const { made, inRange, direction } = desk.forecaster.score;
-  console.log(`range ${(inRange / made).toFixed(3)} direction ${(direction / made).toFixed(3)} of ${made}`);
-  assert.ok(inRange / made > 0.7 && inRange / made < 0.9);
-  assert.equal(desk.ledger.orders.length, 0);
+  const { made, inRange } = desk.forecaster.score;
+  assert.ok(inRange / made > 0.7 && inRange / made < 0.9, `${inRange / made}`);
 });
 
-test('in the simulated crash, protection loses less than doing nothing', () => {
-  const run = (mode) => {
-    const feed = new SimFeed({ random: seeded(3) });
-    let ts = 0;
-    const desk = new Desk({ instruments: feed.instruments, simulated: true, now: () => ts });
-    const step = () => desk.apply(feed.step((ts += 1000)));
-    for (let i = 0; i < 100; i++) step();
-    desk.configure({ mode });
-    for (const symbol of ['HALO', 'VOLT', 'TERN']) desk.order({ side: 'buy', symbol, qty: 120 });
-    feed.crash();
-    for (let i = 0; i < 80; i++) step();
-    return desk.value();
-  };
-  assert.ok(run('auto') > run('watch'));
-});
-
-test('a price hovering at the limit raises one alert, not many', () => {
-  const { desk, price } = rig('ask');
-  desk.order({ side: 'buy', symbol: 'AAA', qty: 100 });
-  for (let i = 0; i < 20; i++) price(i % 2 ? 9210 : 9190);
-  assert.equal(desk.journal.filter((j) => j.kind === 'ask').length, 1);
-});
-
-test('headlines from before you bought do not trigger a sale', () => {
-  const { desk, price } = rig('auto');
-  for (let i = 0; i < 30; i++) price(10000 + (i % 2) * 10);
-  price(9990, 10000, [{ headline: 'Regulators open fraud investigation into A' }]);
-  desk.order({ side: 'buy', symbol: 'AAA', qty: 100 });
-  price(9980);
-  assert.equal(desk.ledger.positions.AAA.qty, 100);
+test('a simulated crash raises the market warning', () => {
+  const feed = new SimFeed({ random: seeded(3) });
+  let ts = 0;
+  const desk = new Desk({ instruments: feed.instruments, simulated: true, now: () => ts });
+  feed.crash();
+  for (let i = 0; i < 60; i++) desk.apply(feed.step((ts += 1000)));
+  assert.ok(keys(desk).includes('market'));
 });

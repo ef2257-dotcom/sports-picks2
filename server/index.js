@@ -3,8 +3,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Desk } from '../public/engine/desk.js';
-import { OrderError } from '../public/engine/ledger.js';
+import { Desk, InputError } from '../public/engine/desk.js';
 import { SimFeed } from '../public/engine/sim.js';
 import { AlpacaFeed } from './alpaca.js';
 
@@ -15,7 +14,7 @@ const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
 
 const digest = (s) => createHash('sha256').update(s).digest();
 
-export function createServer({ desk, crash, password, save = () => {} }) {
+export function createServer({ desk, feed, crash, password, save = () => {} }) {
   const clients = new Set();
   const publish = () => {
     if (!clients.size) return;
@@ -33,9 +32,23 @@ export function createServer({ desk, crash, password, save = () => {} }) {
   };
 
   const actions = {
-    '/api/order': (b) => desk.order(b),
-    '/api/decide': (b) => desk.decide(b),
+    '/api/dismiss': (b) => desk.dismiss(b),
     '/api/settings': (b) => desk.configure(b),
+    '/api/watch': async (b) => {
+      const symbol = typeof b.symbol === 'string' ? b.symbol.trim().toUpperCase() : '';
+      if (!/^[A-Z]{1,5}(\.[A-Z])?$/.test(symbol)) throw new InputError('Enter a ticker symbol, such as AAPL.');
+      if (Object.hasOwn(desk.quotes, symbol)) return;
+      if (Object.keys(desk.quotes).length >= 50) throw new InputError('Your list is full at 50 stocks. Remove one first.');
+      const found = await feed.add(symbol);
+      if (!found) throw new InputError(`No stock found for ${symbol}.${desk.simulated ? ' This is the invented market; connect real prices to look up any US stock.' : ''}`);
+      if (Object.hasOwn(desk.quotes, symbol)) return; // added twice at once
+      desk.watch(found);
+      desk.apply(await (feed.poll ?? feed.step).call(feed));
+    },
+    '/api/unwatch': (b) => {
+      desk.unwatch(b.symbol);
+      feed?.remove?.(b.symbol);
+    },
     ...(crash && { '/api/crash': () => crash() }),
   };
 
@@ -75,9 +88,9 @@ export function createServer({ desk, crash, password, save = () => {} }) {
         }
         if (!body || typeof body !== 'object') return send(400, { error: 'Send JSON.' });
         try {
-          run(body);
+          await run(body);
         } catch (e) {
-          if (e instanceof OrderError || e instanceof RangeError) return send(400, { error: e.message });
+          if (e instanceof InputError || e instanceof RangeError) return send(400, { error: e.message });
           throw e;
         }
         save();
@@ -129,12 +142,12 @@ function start() {
     process.exit(1);
   }
   const live = Boolean(env.ALPACA_KEY_ID && env.ALPACA_SECRET_KEY);
-  const file = path.join(env.DATA_DIR ?? path.join(ROOT, 'data'), live ? 'live-prices.json' : 'simulated.json');
+  const file = path.join(env.DATA_DIR ?? path.join(ROOT, 'data'), live ? 'research-live.json' : 'research-simulated.json');
   let saved;
   try {
     saved = JSON.parse(readFileSync(file, 'utf8'));
   } catch (e) {
-    // A damaged file must stop the start, or the next save would wipe the account.
+    // A damaged file must stop the start, or the next save would wipe the watch list.
     if (e.code !== 'ENOENT') throw new Error(`Could not read ${file}: ${e.message}`);
   }
   const save = () => {
@@ -146,15 +159,15 @@ function start() {
   let feed;
   if (live) {
     const symbols = (env.SYMBOLS ?? 'AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,JPM,SPY,QQQ').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
-    const held = Object.keys(saved?.ledger.positions ?? {});
-    feed = new AlpacaFeed({ key: env.ALPACA_KEY_ID, secret: env.ALPACA_SECRET_KEY, symbols: [...new Set([...symbols, ...held])] });
+    feed = new AlpacaFeed({ key: env.ALPACA_KEY_ID, secret: env.ALPACA_SECRET_KEY, symbols: saved ? Object.keys(saved.quotes) : [...new Set(symbols)] });
   } else {
     feed = new SimFeed({ quotes: saved?.quotes });
   }
-  const desk = new Desk({ instruments: feed.instruments, simulated: !live, saved, maxAgeMs: live ? 5 * 60_000 : Infinity });
+  const instruments = live ? feed.symbols.map((symbol) => ({ symbol, name: symbol })) : saved ? feed.all.filter((i) => saved.quotes[i.symbol]) : feed.instruments;
+  const desk = new Desk({ instruments, simulated: !live, saved, maxAgeMs: live ? 5 * 60_000 : Infinity });
   if (!live && !saved) for (let i = 300; i > 0; i--) desk.apply(feed.step(Date.now() - i * 1000));
 
-  const { server, publish } = createServer({ desk, password, save, crash: live ? null : () => feed.crash() });
+  const { server, publish } = createServer({ desk, feed, password, save, crash: live ? null : () => feed.crash() });
   const every = live ? 15_000 : 1000;
   const tick = async () => {
     try {
@@ -170,7 +183,7 @@ function start() {
     setTimeout(tick, every);
   };
   server.listen(port, host, () => {
-    console.log(`Lookout is running at http://${host}:${port} with ${live ? 'real prices from Alpaca' : 'a simulated market'} and practice money.`);
+    console.log(`Lookout is running at http://${host}:${port} with ${live ? 'real prices from Alpaca' : 'a simulated market'}.`);
     tick();
   });
 }

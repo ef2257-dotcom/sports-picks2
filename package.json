@@ -2,7 +2,7 @@
   "name": "lookout",
   "version": "0.1.0",
   "private": true,
-  "description": "Practice stock trading with a built-in agent that watches prices and news and protects your holdings",
+  "description": "Stock research with a built-in agent that watches prices and news and warns you",
   "type": "module",
   "engines": { "node": ">=22.1" },
   "scripts": {

@@ -1,168 +1,125 @@
-// Ties the account, the agent and a price feed together. Runs on the server or in a browser.
-import { Ledger, OrderError } from './ledger.js';
-import { Forecaster, Guard, checkSettings, HORIZON } from './agent.js';
+// Ties the watch list, the agent and a price feed together. Runs on the server or in a browser.
+import { Forecaster, checkSettings, findAlerts, study, brief, overview, DEFAULTS } from './agent.js';
 import { scoreHeadline } from './news.js';
 
 const HISTORY = 240;
 const ALARM_SCORE = -0.5;
 const NEWS_FRESH_MS = 60 * 60 * 1000;
-const JUMP = 0.35; // a one-step move this big is more likely a share split or bad data
+
+// A mistake by the user, safe to show to them.
+export class InputError extends Error {}
 
 export class Desk {
   constructor({ instruments, simulated, saved, maxAgeMs = Infinity, now = Date.now }) {
     this.simulated = simulated;
     this.maxAgeMs = maxAgeMs;
     this.now = now;
-    this.ledger = new Ledger(saved?.ledger);
-    this.guard = new Guard(saved?.guard);
+    this.settings = { ...DEFAULTS, ...saved?.settings };
     this.forecaster = new Forecaster();
     this.journal = saved?.journal ?? [];
     this.news = saved?.news ?? [];
-    this.alarms = saved?.alarms ?? {};
-    this.actions = [];
+    this.alarms = saved?.alarms ?? {}; // symbol -> latest fresh bad headline
+    this.dismissed = new Set(saved?.dismissed);
+    this.raised = new Set(saved?.raised);
+    this.alerts = [];
     this.feedError = null;
+    this.movers = []; // big moves elsewhere in the market: [{ symbol, name, price, today }]
     this.quotes = {};
-    for (const { symbol, name } of instruments) {
-      const q = saved?.quotes?.[symbol];
-      this.quotes[symbol] = { name, price: q?.price ?? null, prevClose: q?.prevClose ?? null, ts: q?.ts ?? 0, history: q?.history ?? [] };
-      for (const p of this.quotes[symbol].history) this.forecaster.observe(symbol, p);
-    }
-    // Keep showing anything still held, even if it was dropped from the watch list.
-    for (const symbol of Object.keys(this.ledger.positions)) {
-      this.quotes[symbol] ??= { name: symbol, history: [], prevClose: null, price: null, ts: 0, ...saved?.quotes?.[symbol] };
-    }
+    for (const i of instruments) this.watch(i, saved?.quotes?.[i.symbol]);
   }
 
-  // batch: { quotes: { SYM: { price, prevClose, ts } }, news: [{ id, headline, symbols, ts, source, url }] }
+  watch({ symbol, name }, q) {
+    this.quotes[symbol] = { price: null, prevClose: null, ts: 0, history: [], daily: [], ...q, name };
+    for (const p of this.quotes[symbol].history) this.forecaster.observe(symbol, p);
+  }
+
+  unwatch(symbol) {
+    if (!Object.hasOwn(this.quotes, symbol)) throw new InputError('That stock is not on your list.');
+    if (Object.keys(this.quotes).length === 1) throw new InputError('Keep at least one stock on your list.');
+    delete this.quotes[symbol];
+    delete this.alarms[symbol];
+    delete this.forecaster.stats[symbol];
+    this.#check();
+  }
+
+  // batch: { quotes: { SYM: { price, prevClose, ts } }, daily: { SYM: [closes] }, news: [{ id, headline, symbols, ts, source, url }] }
   apply(batch) {
+    if (batch.movers) this.movers = batch.movers;
+    for (const [symbol, closes] of Object.entries(batch.daily ?? {})) if (this.quotes[symbol]) this.quotes[symbol].daily = closes;
     for (const item of batch.news ?? []) this.#hear(item);
     for (const [symbol, next] of Object.entries(batch.quotes ?? {})) {
       const q = this.quotes[symbol];
       if (!q || !Number.isSafeInteger(next.price) || next.price < 1) continue;
       if (next.prevClose) q.prevClose = next.prevClose;
       if (next.ts <= q.ts) continue; // no new trade, e.g. the market is closed
-      const position = this.ledger.positions[symbol];
-      if (q.price && Math.abs(next.price / q.price - 1) > JUMP && position && !this.guard.suspect[symbol]) {
-        this.guard.suspect[symbol] = true;
-        this.#log('warn', `${symbol} jumped from ${usd(q.price)} to ${usd(next.price)} in one step. That can be a share split or bad data, so I will not sell it without asking.`);
-      }
       q.price = next.price;
       q.ts = next.ts;
       q.history.push(next.price);
       if (q.history.length > HISTORY) q.history.shift();
-      if (position) position.peak = Math.max(position.peak, next.price);
       this.forecaster.observe(symbol, next.price);
     }
-    this.#protect();
+    this.#check();
   }
 
   #hear(raw) {
     if (this.news.some((n) => n.id === raw.id)) return;
-    const item = { ...raw, symbols: raw.symbols.filter((s) => this.quotes[s]), score: scoreHeadline(raw.headline) };
+    const item = { ...raw, score: scoreHeadline(raw.headline) };
     this.news.push(item);
     this.news.sort((a, b) => b.ts - a.ts);
-    this.news.length = Math.min(this.news.length, 60);
+    this.news.length = Math.min(this.news.length, 100);
     if (this.now() - item.ts > NEWS_FRESH_MS) return; // old news is already in the price
     for (const symbol of item.symbols) {
+      if (!Object.hasOwn(this.quotes, symbol)) continue;
       this.forecaster.hearNews(symbol, item.score);
       if (item.score <= ALARM_SCORE) this.alarms[symbol] = { id: item.id, headline: item.headline, ts: item.ts };
     }
   }
 
-  value() {
-    return this.ledger.cash + this.#holdings().reduce((sum, h) => sum + h.qty * h.price, 0);
-  }
-
-  #holdings() {
-    return Object.entries(this.ledger.positions).map(([symbol, p]) => ({
-      symbol, ...p, price: this.quotes[symbol].price ?? Math.round(p.cost / p.qty),
-    }));
-  }
-
-  #stale(symbol) {
-    return this.now() - this.quotes[symbol].ts > this.maxAgeMs;
-  }
-
-  #protect() {
+  #check() {
     for (const [s, a] of Object.entries(this.alarms)) if (this.now() - a.ts > NEWS_FRESH_MS) delete this.alarms[s];
-    const holdings = this.#holdings();
-    const forecasts = Object.fromEntries(holdings.map((h) => [h.symbol, this.forecaster.forecast(h.symbol)]));
-    const before = new Set(this.actions.map((a) => a.key));
-    this.actions = this.guard.assess({ holdings, value: this.value(), forecasts, alarms: this.alarms });
-    const { mode } = this.guard.settings;
-    for (const action of [...this.actions]) {
-      if (action.auto && !action.sells.some((s) => this.#stale(s.symbol))) this.#execute(action, 'agent');
-      else if (!before.has(action.key)) this.#log(mode === 'watch' ? 'warn' : 'ask', action.reason);
-    }
+    const stocks = Object.entries(this.quotes).map(([symbol, q]) => ({ symbol, ...q }));
+    const found = findAlerts({ stocks, alarms: this.alarms, settings: this.settings, raised: this.raised });
+    for (const a of found) if (!this.raised.has(a.key)) this.#log(a.text);
+    this.raised = new Set(found.map((a) => a.key));
+    for (const key of this.dismissed) if (!this.raised.has(key)) this.dismissed.delete(key); // may warn again next time
+    this.alerts = found.filter((a) => !this.dismissed.has(a.key));
   }
 
-  #execute(action, by) {
-    for (const { symbol, qty } of action.sells) {
-      const o = this.ledger.sell(symbol, qty, this.quotes[symbol].price, { by, ts: this.now() });
-      this.#log('sell', `Sold ${qty} ${symbol} at ${usd(o.price)}. ${by === 'agent' ? action.reason : 'You approved it.'}`);
-    }
-    this.guard.done(action, this.value());
-    this.actions = this.actions.filter((a) => a !== action);
-  }
-
-  order({ side, symbol, qty }) {
-    if (typeof symbol !== 'string' || !Object.hasOwn(this.quotes, symbol)) throw new OrderError('Unknown stock.');
-    if (side !== 'buy' && side !== 'sell') throw new OrderError('Choose buy or sell.');
-    const q = this.quotes[symbol];
-    if (q.price && this.#stale(symbol)) throw new OrderError('The last price is too old to trade on. The market is probably closed.');
-    const isNew = !this.ledger.positions[symbol];
-    const o = this.ledger[side](symbol, qty, q.price, { by: 'you', ts: this.now() });
-    // You bought knowing the news so far, so only later headlines should raise an alarm.
-    if (isNew && this.alarms[symbol]) this.guard.handledNews[symbol] = this.alarms[symbol].id;
-    this.#log(side, `You ${side === 'buy' ? 'bought' : 'sold'} ${qty} ${symbol} at ${usd(o.price)}.`);
-    this.#protect();
-    return o;
-  }
-
-  decide({ key, approve }) {
-    const action = this.actions.find((a) => a.key === key);
-    if (!action) throw new OrderError('That suggestion is no longer needed.');
-    if (approve === true) {
-      if (action.sells.some((s) => this.#stale(s.symbol))) throw new OrderError('The last price is too old to trade on. The market is probably closed.');
-      this.#execute(action, 'you');
-    } else {
-      this.guard.snooze(action);
-      this.actions = this.actions.filter((a) => a !== action);
-      this.#log('note', `You kept ${action.kind === 'floor' ? 'everything' : action.sells[0].symbol}. ${action.kind === 'news' ? 'I will speak up if there is more bad news.' : 'I will check again soon.'}`);
-    }
+  dismiss({ key }) {
+    if (!this.raised.has(key)) return;
+    this.dismissed.add(key);
+    this.#check();
   }
 
   configure(input) {
-    const before = this.guard.settings.mode;
-    this.guard.settings = checkSettings(input, this.guard.settings);
-    const { mode } = this.guard.settings;
-    if (mode !== before) {
-      this.#log('note', { watch: 'Now only warning you.', ask: 'Now asking before I sell.', auto: 'Now selling on my own when a limit is hit.' }[mode]);
-    }
-    this.#protect();
+    this.settings = checkSettings(input, this.settings);
+    this.#check();
   }
 
-  #log(kind, text) {
-    this.journal.unshift({ kind, text, ts: this.now() });
+  #log(text) {
+    this.journal.unshift({ text, ts: this.now() });
     this.journal.length = Math.min(this.journal.length, 100);
   }
 
   snapshot() {
-    const stocks = Object.entries(this.quotes).map(([symbol, q]) => ({
-      symbol, ...q, stale: this.#stale(symbol), mood: this.forecaster.newsMood(symbol), forecast: this.forecaster.forecast(symbol),
-    }));
-    const { cash, realized, startCash, orders } = this.ledger;
+    const stocks = Object.entries(this.quotes).map(([symbol, q]) => {
+      const facts = study(q.daily, q.price);
+      const latest = this.news.find((n) => n.symbols.includes(symbol));
+      return {
+        symbol, ...q, facts, stale: this.now() - q.ts > this.maxAgeMs, forecast: this.forecaster.forecast(symbol),
+        brief: brief({ symbol, ...q, facts, latest }),
+      };
+    });
     return {
-      simulated: this.simulated, feedError: this.feedError, horizon: HORIZON, ts: this.now(),
-      stocks, holdings: this.#holdings(), value: this.value(), high: this.guard.high, cash, realized, startCash,
-      orders: orders.slice(0, 30), settings: this.guard.settings, actions: this.actions,
-      journal: this.journal.slice(0, 40), news: this.news.slice(0, 30), score: this.forecaster.score,
+      simulated: this.simulated, feedError: this.feedError, stocks, overview: overview(stocks, this.news.slice(0, 60)),
+      movers: this.movers.filter((m) => !this.quotes[m.symbol]).slice(0, 6), settings: this.settings, alerts: this.alerts,
+      journal: this.journal.slice(0, 40), news: this.news.slice(0, 60), score: this.forecaster.score,
     };
   }
 
   toJSON() {
-    const { ledger, guard, journal, news, alarms, quotes } = this;
-    return { version: 1, ledger, guard, journal, news, alarms, quotes };
+    const { settings, journal, news, alarms, quotes, dismissed, raised } = this;
+    return { version: 2, settings, journal, news, alarms, quotes, dismissed: [...dismissed], raised: [...raised] };
   }
 }
 

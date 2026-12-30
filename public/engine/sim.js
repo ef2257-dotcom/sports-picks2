@@ -19,7 +19,8 @@ export function seeded(seed) {
 }
 
 export class SimFeed {
-  instruments = COMPANIES.map(([symbol, name]) => ({ symbol, name }));
+  all = COMPANIES.map(([symbol, name]) => ({ symbol, name }));
+  instruments = this.all.slice(0, 7); // the rest are there to be found by the market scan
 
   constructor({ random = Math.random, quotes = {} } = {}) {
     this.random = random;
@@ -27,12 +28,25 @@ export class SimFeed {
     this.pendingNews = [];
     this.stocks = COMPANIES.map(([symbol, name, base, vol]) => {
       const price = quotes[symbol]?.price ?? base;
-      return { symbol, name, base, vol, price, prevClose: quotes[symbol]?.prevClose ?? price, push: 0 };
+      const daily = quotes[symbol]?.daily ?? this.#pastYear(base, vol * 12);
+      return { symbol, name, base, vol, price, daily, prevClose: daily.at(-1), push: 0 };
     });
+  }
+
+  async add(symbol) {
+    return this.all.find((i) => i.symbol === symbol) ?? null;
   }
 
   #normal() {
     return Math.sqrt(-2 * Math.log(1 - this.random())) * Math.cos(2 * Math.PI * this.random());
+  }
+
+  // A year of closes, built backwards so that it ends at today's starting price.
+  #pastYear(end, vol) {
+    const slope = (this.random() - 0.4) * 0.002;
+    const closes = [end];
+    for (let i = 1; i < 252; i++) closes.unshift(Math.max(100, Math.round(closes[0] * Math.exp(-slope - this.#normal() * vol))));
+    return closes;
   }
 
   #pick(list) {
@@ -64,6 +78,8 @@ export class SimFeed {
     }
     const news = this.pendingNews.map((n, i) => ({ ...n, id: `sim-${ts}-${i}`, ts, source: 'Invented', url: null }));
     this.pendingNews = [];
-    return { quotes, news };
+    const movers = this.stocks.map((s) => ({ symbol: s.symbol, name: s.name, price: s.price, today: (s.price / s.prevClose - 1) * 100 }))
+      .sort((a, b) => Math.abs(b.today) - Math.abs(a.today));
+    return { quotes, news, movers, daily: Object.fromEntries(this.stocks.map((s) => [s.symbol, s.daily])) };
   }
 }
